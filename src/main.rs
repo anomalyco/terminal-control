@@ -138,6 +138,15 @@ const MARKERS_HELP: &str = "\
 List named markers from a .termctrl recording. Use the timestamps to audit an edit plan, or inspect
 screens with `termctrl show --recording FILE --at-marker NAME` before exporting a demo video.";
 
+const STOP_HELP: &str = "\
+Stop ends a named session gracefully. It sends SIGTERM to the application's process group and
+waits up to two seconds for the application to exit, so shutdown handlers can run and clean up
+helpers they manage. Only if the application is still running after that grace period does stop
+escalate to SIGKILL, so stopping always finishes in bounded time.
+
+Example:
+  termctrl stop demo";
+
 const DRIVER_HELP: &str = "\
 Driver mode serves isolated embedded sessions as newline-delimited JSON over standard input and
 standard output. It is used by the `@kitlangton/terminal-control` package; standard output
@@ -199,7 +208,8 @@ enum Command {
     Logs(LogsArgs),
     /// Restart a named session, reusing launch settings by default.
     Restart(RestartArgs),
-    /// Terminate a named session.
+    /// Stop a named session gracefully (SIGTERM, then SIGKILL after a grace period).
+    #[command(after_help = STOP_HELP)]
     Stop(SessionArgs),
     /// Export a video from a recorded persistent session.
     #[command(after_help = VIDEO_HELP)]

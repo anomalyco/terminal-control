@@ -27,7 +27,7 @@ termctrl show app
 termctrl stop app
 ```
 
-Always stop named sessions after use unless the user explicitly wants the live process retained.
+Always stop named sessions after use unless the user explicitly wants the live process retained. `stop` is graceful: it sends `SIGTERM` to the application's process group, waits up to two seconds for cleanup handlers to run, and escalates to `SIGKILL` only if the application is still running.
 
 Keep an application visible and human-controlled in the current terminal pane while exposing the
 same session controls to agents:

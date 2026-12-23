@@ -19,6 +19,12 @@ const OUTPUT_BATCH: usize = OUTPUT_QUEUE;
 const OUTPUT_CHUNK: usize = 1024;
 const SEMANTIC_PROTOCOL_VERSION: u8 = 6;
 const MOUSE_PROTOCOL_VERSION: u8 = 7;
+/// How long `stop` waits for the application to exit after `SIGTERM` before
+/// escalating to `SIGKILL`. Long enough for shutdown handlers to clean up
+/// helpers they manage, short enough that stopping stays bounded.
+const STOP_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// How long `stop` waits to reap the child after escalating to `SIGKILL`.
+const STOP_KILL_WAIT: Duration = Duration::from_secs(1);
 
 struct Output {
     at_ms: u64,
@@ -630,7 +636,13 @@ impl Session {
         recording.marker(name)
     }
 
-    /// Terminate the application owned by this session.
+    /// Stop the application owned by this session.
+    ///
+    /// On Unix this sends `SIGTERM` to the application's process group and
+    /// waits up to two seconds for it to exit, so shutdown
+    /// handlers can run and clean up helpers they manage (including helpers
+    /// in other process groups). Only if the application is still running
+    /// after the grace period does it escalate to `SIGKILL`.
     pub fn stop(&mut self) -> Result<()> {
         self.terminate();
         Ok(())
@@ -706,26 +718,82 @@ impl Session {
             return;
         }
         #[cfg(unix)]
-        if let Some(process_group) = self.process_group.take() {
-            unsafe {
-                libc::kill(-process_group, libc::SIGKILL);
+        let process_group = self.process_group.take();
+        #[cfg(unix)]
+        let graceful = match process_group {
+            Some(process_group) => {
+                // Ask the whole process group to shut down first so the
+                // application's handlers can run and stop helpers it manages,
+                // including helpers in other process groups that a group
+                // signal alone would never reach.
+                signal_process_group(process_group, libc::SIGTERM);
+                true
             }
+            // Without a process group there is nothing to signal gracefully;
+            // fall back to killing the child directly.
+            None => false,
+        };
+        #[cfg(not(unix))]
+        let graceful = false;
+        if !graceful && self.exit.is_none() {
+            let _ = self.child.kill();
         }
-        let _ = self.child.kill();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while self.exit.is_none() && Instant::now() < deadline {
-            // The PTY reader may be blocked by the bounded queue while the child exits.
-            // Keep draining one chunk at a time so forced shutdown cannot deadlock on backpressure.
-            let _ = self.consume_one();
-            if let Ok(Some(status)) = self.child.try_wait() {
-                self.exit = Some(status.into());
-                break;
+        let wait = if graceful { STOP_GRACE_PERIOD } else { STOP_KILL_WAIT };
+        #[cfg(not(unix))]
+        let process_group: Option<i32> = None;
+        let settled = self.wait_for_stop(process_group, Instant::now() + wait);
+        if !settled {
+            // The grace period expired with the application (or a member of
+            // its process group) still running. Escalate so `stop` stays
+            // bounded instead of waiting on an application that ignores
+            // `SIGTERM`.
+            #[cfg(unix)]
+            if let Some(process_group) = process_group {
+                signal_process_group(process_group, libc::SIGKILL);
             }
-            thread::sleep(Duration::from_millis(1));
+            if self.exit.is_none() {
+                let _ = self.child.kill();
+            }
+            self.wait_for_stop(process_group, Instant::now() + STOP_KILL_WAIT);
         }
         self.output_closed = true;
         self.stopped = true;
         self.semantic.take();
+    }
+
+    /// Wait until the child has exited and, on Unix, its process group is
+    /// gone, or until `deadline`. Returns whether both settled in time.
+    ///
+    /// The process group matters as well as the child: a descendant that
+    /// received `SIGTERM` may still be cleaning up after the child exits,
+    /// and it should get the rest of the grace period rather than an
+    /// immediate `SIGKILL` or being left behind as an orphan.
+    fn wait_for_stop(&mut self, process_group: Option<i32>, deadline: Instant) -> bool {
+        loop {
+            // The PTY reader may be blocked by the bounded queue while the
+            // child exits. Keep draining one chunk at a time so shutdown
+            // cannot deadlock on backpressure.
+            let _ = self.consume_one();
+            if self.exit.is_none()
+                && let Ok(Some(status)) = self.child.try_wait()
+            {
+                self.exit = Some(status.into());
+            }
+            #[cfg(unix)]
+            let group_gone = process_group.is_none_or(|group| !process_group_exists(group));
+            #[cfg(not(unix))]
+            let group_gone = {
+                let _ = process_group;
+                true
+            };
+            if self.exit.is_some() && group_gone {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn finish_exited_output(&mut self) -> Result<()> {
@@ -806,6 +874,22 @@ fn retain_recent(ansi: &mut Vec<u8>, bytes: &[u8], max_bytes: usize, truncated: 
         *truncated = true;
     }
     ansi.extend_from_slice(bytes);
+}
+
+#[cfg(unix)]
+fn signal_process_group(process_group: i32, signal: i32) {
+    unsafe {
+        libc::kill(-process_group, signal);
+    }
+}
+
+#[cfg(unix)]
+fn process_group_exists(process_group: i32) -> bool {
+    // Signal 0 performs error checking without delivering a signal. The
+    // group is gone only when the kernel reports no such process group;
+    // any other outcome (including a permission error) means members remain.
+    unsafe { libc::kill(-process_group, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 impl Drop for Session {
@@ -2506,6 +2590,60 @@ mod tests {
 
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         let _ = std::fs::remove_file(pid_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_sends_sigterm_so_cleanup_handlers_run() {
+        let ready_path = std::env::temp_dir().join(format!(
+            "termctrl-graceful-stop-ready-{}.log",
+            std::process::id()
+        ));
+        let cleanup_path = std::env::temp_dir().join(format!(
+            "termctrl-graceful-stop-cleanup-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ready_path);
+        let _ = std::fs::remove_file(&cleanup_path);
+        // The helper runs in its own process group (job control), like a
+        // server or watcher the application manages. Only the application's
+        // own cleanup handler can stop it, so it must receive `SIGTERM`
+        // instead of being `SIGKILL`ed outright.
+        let script = format!(
+            "set -m; sleep 30 & helper=$!; \
+             trap \"kill $helper 2>/dev/null; printf cleanup > '{}'; exit 0\" TERM; \
+             printf ready > '{}'; \
+             while :; do sleep 1; done",
+            cleanup_path.display(),
+            ready_path.display()
+        );
+        let mut session = Session::start(
+            &["sh".to_owned(), "-c".to_owned(), script],
+            None,
+            None,
+            &Options::default(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready_path.exists() {
+            assert!(Instant::now() < deadline, "child did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let started = Instant::now();
+        session.stop().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&cleanup_path).unwrap(),
+            "cleanup",
+            "stop must let the SIGTERM cleanup handler run"
+        );
+        assert!(
+            started.elapsed() < STOP_GRACE_PERIOD,
+            "stop should return once the application exits, not wait out the grace period"
+        );
+        let _ = std::fs::remove_file(ready_path);
+        let _ = std::fs::remove_file(cleanup_path);
     }
 
     #[cfg(unix)]

@@ -116,6 +116,7 @@ termctrl stop demo
 - `prune --dry-run` previews retained exited sessions and stale sockets; `prune` removes them without deleting recording artifacts.
 - `resize demo --cols 132 --rows 38` tests responsive layouts.
 - `restart demo` relaunches with the stored command, cwd, viewport, and recording settings.
+- `stop demo` is graceful: it sends `SIGTERM` to the application's process group and waits up to two seconds for it to exit, so shutdown handlers can clean up helpers they manage. It escalates to `SIGKILL` only if the application is still running after that grace period.
 - An exited session keeps its final screen for `show` until stopped.
 
 For fast automation, batch a known `send` → `wait` → `show` transition in one shell call, or use

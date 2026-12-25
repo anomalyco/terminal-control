@@ -16,7 +16,7 @@ A named terminal application that remains available across waiting, input, resiz
 
 An embedded session owns the same live terminal lifecycle in-process; the named CLI session commands are an adapter for interacting with that lifecycle across invocations.
 
-Named `show` reads are immediate; explicit readiness waits end when their text appears. Quiet-time
+Named `show` reads are immediate; explicit readiness waits end when their text appears and do not block other commands on the session while pending, so concurrent input can satisfy a wait. Quiet-time
 settling and input pacing are separate, intentional policies—not mandatory delays between actions.
 The TypeScript client's stable captures retain a quiet-period default for snapshot tests; demos
 can wait for readiness and explicitly capture immediately.

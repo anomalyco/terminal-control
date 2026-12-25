@@ -174,7 +174,7 @@ enum Command {
     /// Run a named, agent-controllable application visibly in this terminal.
     #[command(after_help = RUN_HELP)]
     Run(RunArgs),
-    /// Wait until a named session includes visible text.
+    /// Wait until a named session includes visible text. Other commands on the session are served while waiting.
     Wait(WaitArgs),
     /// Send ordered input to a named session.
     #[command(after_help = SEND_HELP)]

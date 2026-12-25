@@ -59,7 +59,7 @@ combine a known transition into one shell call:
 termctrl send app text:help enter && termctrl wait app "Commands" && termctrl show app
 ```
 
-The wait ends as soon as the text appears; its timeout is a maximum, not a fixed delay. Do not
+The wait ends as soon as the text appears; its timeout is a maximum, not a fixed delay. A pending wait does not block `send`, `show`, `status`, or `stop` on the same session, and a concurrent `send` can produce the output it is waiting for. Do not
 insert sleeps between these commands. Inspect text during interaction, save PNGs only for visual
 checks or requested evidence, and export video after driving the app. With MCP, prefer `interact`
 with `waitFor` to combine keyboard input, readiness, and a screen read in one tool call.

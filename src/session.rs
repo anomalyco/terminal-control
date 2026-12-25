@@ -1313,10 +1313,26 @@ mod implementation {
     }
 
     pub fn request(socket: &Path, request: &Request) -> Result<Response> {
+        request_with_timeout(socket, request, None)
+    }
+
+    fn request_with_timeout(
+        socket: &Path,
+        request: &Request,
+        timeout: Option<Duration>,
+    ) -> Result<Response> {
         ensure_socket_path(socket)?;
         let mut stream = UnixStream::connect(socket).with_context(|| {
             format!("connect to session at {}; is it running?", socket.display())
         })?;
+        if let Some(timeout) = timeout {
+            stream
+                .set_read_timeout(Some(timeout))
+                .context("set session response timeout")?;
+            stream
+                .set_write_timeout(Some(timeout))
+                .context("set session request timeout")?;
+        }
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut stream);
         serde_json::to_writer(&mut writer, request).context("write session request")?;
         writer.flush().context("flush session request")?;
@@ -1329,7 +1345,7 @@ mod implementation {
     }
 
     pub fn list() -> Result<Vec<NamedSessionStatus>> {
-        let mut sessions = Vec::new();
+        let mut discovered = Vec::new();
         for entry in fs::read_dir(runtime_dir()?).context("read session runtime directory")? {
             let path = entry.context("read session runtime entry")?.path();
             if path.extension().and_then(|extension| extension.to_str()) != Some("sock") {
@@ -1342,26 +1358,58 @@ mod implementation {
             else {
                 continue;
             };
-            let (status, error, unavailable) = match request(&path, &Request::Status) {
-                Ok(response) => (response.status, response.error, None),
-                Err(error) => {
-                    let reason = if stale_socket_error(&error) {
-                        UnavailableReason::Stale
-                    } else {
-                        UnavailableReason::IncompatibleProtocol
-                    };
-                    (None, Some(format!("{error:#}")), Some(reason))
-                }
-            };
-            sessions.push(NamedSessionStatus {
-                name,
-                status,
-                error,
-                unavailable,
-            });
+            discovered.push((name, path));
         }
+        Ok(query_sessions(discovered, CONTROL_TIMEOUT))
+    }
+
+    fn query_sessions(
+        discovered: Vec<(String, PathBuf)>,
+        timeout: Duration,
+    ) -> Vec<NamedSessionStatus> {
+        // Query every session concurrently with a bounded wait, so one hung or
+        // long-waiting daemon cannot stall discovery of the rest.
+        let mut sessions = thread::scope(|scope| {
+            let handles: Vec<_> = discovered
+                .iter()
+                .map(|(name, path)| {
+                    scope.spawn(move || {
+                        let (status, error, unavailable) =
+                            match request_with_timeout(path, &Request::Status, Some(timeout)) {
+                                Ok(response) => (response.status, response.error, None),
+                                Err(error) => {
+                                    let reason = if stale_socket_error(&error) {
+                                        UnavailableReason::Stale
+                                    } else {
+                                        UnavailableReason::IncompatibleProtocol
+                                    };
+                                    (None, Some(format!("{error:#}")), Some(reason))
+                                }
+                            };
+                        NamedSessionStatus {
+                            name: name.clone(),
+                            status,
+                            error,
+                            unavailable,
+                        }
+                    })
+                })
+                .collect();
+            discovered
+                .iter()
+                .zip(handles)
+                .map(|((name, _), handle)| {
+                    handle.join().unwrap_or_else(|_| NamedSessionStatus {
+                        name: name.clone(),
+                        status: None,
+                        error: Some("session status query panicked".to_owned()),
+                        unavailable: Some(UnavailableReason::IncompatibleProtocol),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
         sessions.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(sessions)
+        sessions
     }
 
     pub fn prune(name: &str, dry_run: bool) -> Result<Option<PruneKind>> {
@@ -1498,6 +1546,7 @@ mod implementation {
             let mut session =
                 Session::start_with_host_responses(command, cwd, record, &options, false)?;
             session.mirror_to(std::io::stdout());
+            let mut pending_waits = Vec::new();
             let (input_send, input_receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
             thread::spawn(move || {
                 let mut stdin = std::io::stdin().lock();
@@ -1511,11 +1560,13 @@ mod implementation {
             let exit = loop {
                 session.consume_batch()?;
                 drain_input(&mut session, &input_receive)?;
+                service_pending_waits(&mut session, &mut pending_waits)?;
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if handle(stream, &mut session, |session| {
+                        if handle(stream, &mut session, &mut pending_waits, |session| {
                             drain_input(session, &input_receive)
                         })? {
+                            service_pending_waits(&mut session, &mut pending_waits)?;
                             break session
                                 .exit
                                 .clone()
@@ -1526,6 +1577,7 @@ mod implementation {
                     Err(error) => return Err(error).context("accept session request"),
                 }
                 if session.has_exited()? || session.stopped {
+                    service_pending_waits(&mut session, &mut pending_waits)?;
                     break session
                         .exit
                         .clone()
@@ -1583,12 +1635,16 @@ mod implementation {
     }
 
     fn run(listener: &UnixListener, session: &mut Session) -> Result<()> {
+        let mut pending_waits = Vec::new();
         loop {
             // Keep parsing and recording output even when no control request is in flight.
             session.consume_batch()?;
+            service_pending_waits(session, &mut pending_waits)?;
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if handle(stream, session, |_| Ok(()))? {
+                    if handle(stream, session, &mut pending_waits, |_| Ok(()))? {
+                        // Answer pending waits (the session has ended) before exiting.
+                        service_pending_waits(session, &mut pending_waits)?;
                         return Ok(());
                     }
                 }
@@ -1617,9 +1673,60 @@ mod implementation {
         Ok(())
     }
 
+    /// A `wait` request parked in the daemon loop instead of blocking it.
+    ///
+    /// The session stays on this thread (Ghostty state is not `Send`), so a
+    /// pending wait is re-checked between other requests rather than handled
+    /// on its own thread. That keeps `send`, `show`, `status`, and `stop`
+    /// responsive while a wait is outstanding, and lets a concurrent `send`
+    /// produce the output the wait is watching for.
+    struct PendingWait {
+        stream: UnixStream,
+        text: String,
+        deadline: Instant,
+    }
+
+    fn service_pending_waits(session: &mut Session, pending: &mut Vec<PendingWait>) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        session.consume_batch()?;
+        let visible = session.terminal.text()?;
+        let ended = session.has_exited()? || session.stopped;
+        let now = Instant::now();
+        let mut index = 0;
+        while index < pending.len() {
+            let wait = &pending[index];
+            let outcome = if visible.contains(wait.text.as_str()) {
+                Some(Response::default())
+            } else if ended {
+                Some(Response::error(format!(
+                    "session ended before visible terminal included {:?}",
+                    wait.text
+                )))
+            } else if now >= wait.deadline {
+                Some(Response::error(format!(
+                    "timed out waiting for visible terminal text {:?}",
+                    wait.text
+                )))
+            } else {
+                None
+            };
+            match outcome {
+                Some(response) => {
+                    let mut wait = pending.remove(index);
+                    let _ = write_response(&mut wait.stream, &response);
+                }
+                None => index += 1,
+            }
+        }
+        Ok(())
+    }
+
     fn handle(
         mut stream: UnixStream,
         session: &mut Session,
+        pending_waits: &mut Vec<PendingWait>,
         mut on_tick: impl FnMut(&mut Session) -> Result<()>,
     ) -> Result<bool> {
         stream
@@ -1640,6 +1747,15 @@ mod implementation {
                 Response::error("session request exceeds 1 MiB")
             }
             Ok(_) => match serde_json::from_slice::<Request>(&bytes) {
+                Ok(Request::Wait { text, timeout_ms }) => {
+                    let deadline = Instant::now()
+                        .checked_add(Duration::from_millis(timeout_ms))
+                        .unwrap_or_else(|| {
+                            Instant::now() + Duration::from_secs(60 * 60 * 24 * 365)
+                        });
+                    pending_waits.push(PendingWait { stream, text, deadline });
+                    return Ok(false);
+                }
                 Ok(request) => {
                     let stop = matches!(request, Request::Stop);
                     let response = match respond(session, request, &mut on_tick) {
@@ -1811,6 +1927,139 @@ mod implementation {
             assert_eq!(response.captured.unwrap().frame.text(), name);
             request(&socket, &Request::Stop).unwrap();
             server.join().unwrap().unwrap();
+        }
+
+        #[test]
+        fn pending_wait_does_not_block_other_requests() {
+            let name = format!("wait-concurrent-{}", std::process::id());
+            let socket = std::env::temp_dir().join(format!("termctrl-{name}.sock"));
+            let server_name = name.clone();
+            let server_socket = socket.clone();
+            let server = thread::spawn(move || {
+                serve(
+                    server_name,
+                    server_socket,
+                    vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "stty -echo; printf 'ready\\n'; while IFS= read -r line; do printf 'got:%s\\n' \"$line\"; done"
+                            .to_owned(),
+                    ],
+                    None,
+                    None,
+                    Options::default(),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while request(&socket, &Request::Ping).is_err() {
+                assert!(Instant::now() < deadline, "session daemon did not start");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // A wait that only a concurrent `send` can satisfy.
+            let wait_socket = socket.clone();
+            let waiter = thread::spawn(move || {
+                request(
+                    &wait_socket,
+                    &Request::Wait {
+                        text: "got:UNBLOCK_ME".to_owned(),
+                        timeout_ms: 10_000,
+                    },
+                )
+            });
+            thread::sleep(Duration::from_millis(300));
+
+            let started = Instant::now();
+            let response = request(&socket, &Request::Status).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "status stalled");
+            assert_eq!(response.status.unwrap().state, super::SessionState::Running);
+
+            let started = Instant::now();
+            let response = request(
+                &socket,
+                &Request::Show {
+                    settle_ms: 0,
+                    deadline_ms: 0,
+                },
+            )
+            .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "show stalled");
+            assert!(response.captured.unwrap().frame.text().contains("ready"));
+
+            let started = Instant::now();
+            request(
+                &socket,
+                &Request::Send {
+                    input: vec![b"UNBLOCK_ME\n".to_vec()],
+                    pace_ms: 0,
+                },
+            )
+            .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "send stalled");
+            let response = waiter.join().unwrap().unwrap();
+            assert_eq!(response.error, None, "send should satisfy the wait");
+
+            // `stop` is also served during a wait, and answers the waiter.
+            let wait_socket = socket.clone();
+            let waiter = thread::spawn(move || {
+                request(
+                    &wait_socket,
+                    &Request::Wait {
+                        text: "NEVER_APPEARS".to_owned(),
+                        timeout_ms: 10_000,
+                    },
+                )
+            });
+            thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            request(&socket, &Request::Stop).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(2), "stop stalled");
+            let response = waiter.join().unwrap().unwrap();
+            assert!(
+                response
+                    .error
+                    .is_some_and(|error| error.contains("session ended")),
+                "pending wait should be answered when the session stops"
+            );
+            server.join().unwrap().unwrap();
+        }
+
+        #[test]
+        fn list_queries_sessions_concurrently_with_a_timeout() {
+            // Two sockets whose owners accept but never answer: discovery must
+            // bound each query and overlap them instead of stalling serially.
+            let mut listeners = Vec::new();
+            let mut discovered = Vec::new();
+            for index in 0..2 {
+                let socket = std::env::temp_dir()
+                    .join(format!("tc-hung-{}-{index}.sock", std::process::id()));
+                let _ = fs::remove_file(&socket);
+                listeners.push(UnixListener::bind(&socket).unwrap());
+                discovered.push((format!("hung-{index}"), socket));
+            }
+            let started = Instant::now();
+            let sessions = query_sessions(discovered.clone(), Duration::from_millis(500));
+            assert!(
+                started.elapsed() < Duration::from_millis(900),
+                "hung sessions should be queried concurrently, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(sessions.len(), 2);
+            for session in &sessions {
+                assert!(session.status.is_none());
+                assert!(
+                    session
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("read session response")),
+                    "hung session should fail on the bounded response wait: {:?}",
+                    session.error
+                );
+            }
+            drop(listeners);
+            for (_, socket) in discovered {
+                let _ = fs::remove_file(socket);
+            }
         }
     }
 }

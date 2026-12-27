@@ -214,6 +214,52 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     expect(snapshot.text).toBe("saved 12 files")
   })
 
+  test("matches frozen patterns without writing lastIndex", async () => {
+    await using session = await terminal.launch({ command: ["sh", "-c", "printf ready; sleep 1"] })
+    await session.screen.waitForText("ready")
+    await session.screen.waitForText(Object.freeze(/ready/), { timeoutMs: 0 })
+  })
+
+  test("matches from the start without changing the caller's regex position", async () => {
+    await using session = await terminal.launch({ command: ["sh", "-c", "printf ready; sleep 1"] })
+    const pattern = /ready/g
+    pattern.lastIndex = 2
+    await session.screen.waitForText(pattern)
+    expect(pattern.lastIndex).toBe(2)
+  })
+
+  test("rejects predicate success after the deadline", async () => {
+    await using session = await terminal.launch({ command: ["sh", "-c", "printf ready; sleep 1"] })
+    await session.screen.waitForText("ready")
+    // Advance the clock before the timeout task can run.
+    const now = spyOn(Date, "now").mockReturnValue(0)
+    try {
+      await expect(session.screen.waitUntil(async () => {
+        now.mockReturnValue(11)
+        return true
+      }, { timeoutMs: 10 })).rejects.toThrow("timed out")
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  test("times out without waiting for a pending predicate to settle", async () => {
+    await using session = await terminal.launch({ command: ["sh", "-c", "printf ready; sleep 1"] })
+    // Bound the failure path so a stuck wait cannot kill the shared driver.
+    const wait = session.screen.waitUntil(() => new Promise<boolean>(() => {}), { timeoutMs: 20 })
+    await expect(Promise.race([wait, Bun.sleep(500)])).rejects.toThrow("timed out")
+  })
+
+  test("checks one immediate snapshot at zero timeout", async () => {
+    await using session = await terminal.launch({ command: ["sh", "-c", "printf ready; sleep 1"] })
+    await session.screen.waitForText("ready")
+    const snapshot = await session.screen.waitUntil((screen) => screen.text === "ready", { timeoutMs: 0 })
+    expect(snapshot.text).toBe("ready")
+    let attempts = 0
+    await expect(session.screen.waitUntil(() => ++attempts > 1, { timeoutMs: 0 })).rejects.toThrow("timed out")
+    expect(attempts).toBe(1)
+  })
+
   test("records resized sessions and saves their timelines", async () => {
     const directory = await mkdtemp(join(tmpdir(), "termctrl-recording-test-"))
     const path = join(directory, "resize.termctrl")

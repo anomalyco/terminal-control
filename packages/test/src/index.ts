@@ -594,9 +594,10 @@ export class Screen {
     if (typeof text === "string") {
       return this.request("waitForText", { text, timeoutMs: options.timeoutMs }, this.sessionId)
     }
+    const pattern = new RegExp(text)
     return this.waitUntil((snapshot) => {
-      text.lastIndex = 0
-      return text.test(snapshot.text)
+      pattern.lastIndex = 0
+      return pattern.test(snapshot.text)
     }, options).then(() => undefined)
   }
 
@@ -613,12 +614,29 @@ export class Screen {
   ): Promise<ScreenSnapshot> {
     const timeoutMs = options.timeoutMs ?? 5_000
     const deadline = Date.now() + timeoutMs
-    while (true) {
-      const snapshot = await this.capture({ allowIncomplete: true, settleMs: 0, deadlineMs: 0 })
-      if (await predicate(snapshot)) return snapshot
-      if (Date.now() >= deadline) throw new Error("timed out waiting for visible terminal predicate")
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
+    const immediate = timeoutMs <= 0
+    do {
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const timeout = immediate ? Promise.resolve() : new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, deadline - Date.now())
+        })
+        const capture = this.capture({ allowIncomplete: true, settleMs: 0, deadlineMs: 0 })
+        // A zero budget still permits one snapshot, but no pending predicate.
+        const snapshot = immediate ? await capture : await Promise.race([capture, timeout])
+        if (!snapshot || (!immediate && Date.now() >= deadline)) break
+        const result = predicate(snapshot)
+        const matched = typeof result === "boolean" ? result : await Promise.race([result, timeout])
+        if (matched && (immediate || Date.now() < deadline)) return snapshot
+        if (immediate || matched === undefined) break
+      } finally {
+        clearTimeout(timer)
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      await new Promise((resolve) => setTimeout(resolve, Math.min(10, remaining)))
+    } while (Date.now() < deadline)
+    throw new Error("timed out waiting for visible terminal predicate")
   }
 
   async capture(options: CaptureOptions = {}): Promise<ScreenSnapshot> {
